@@ -1,0 +1,52 @@
+# Regras udev para o robo Micky
+#
+# Instalar:
+#   sudo cp 99-micky-usb-serial.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# IMPORTANTE - numero do barramento USB:
+# O KERNELS de um dispositivo USB tem o formato "<barramento>-<porta>[.<porta do hub>]"
+# (ex: 3-5.3). O NUMERO DO BARRAMENTO (o "3") NAO E ESTAVEL: o kernel pode
+# numerar os controladores USB em outra ordem a cada boot (ja vimos 1-5.3 e
+# 3-5.3 para o mesmo cabo na mesma porta). Por isso todas as regras abaixo
+# usam "*-<porta>" para casar so pela porta fisica, independente do barramento.
+#
+# Para descobrir a porta de um dispositivo:
+#   udevadm info -a -n /dev/ttyACMx | grep -E 'KERNELS=="[0-9]+-[0-9.]+"' | head -1
+# e use so a parte depois do "-" (ex: 3-5.3 -> "*-5.3").
+#
+# ATENCAO: o ATTRS{idVendor} e o KERNELS== combinados numa mesma regra tem
+# que vir do MESMO nivel na arvore de dispositivos (mesmo bloco "looking at
+# parent device" na saida do udevadm info -a). O idVendor fica no nivel
+# "X-Y.Z" (ex: 3-5.3), e NAO no nivel de interface "X-Y.Z:1.0".
+
+# ---------------------------------------------------------------------------
+# Hokuyo URG-Series (15d1:0000)
+# Os dois lidars tem o mesmo VID:PID e nao expoem serial por unidade, entao a
+# unica forma de diferencia-los e pela porta fisica USB. Se trocar os cabos
+# de porta, refaca a leitura e atualize aqui.
+# ---------------------------------------------------------------------------
+# Os dois ficam no hub USB externo (o que esta na porta 5 do PC). Nao use as
+# portas "1.x": elas passam por um hub interno do PC (GenesysLogic 05e3:0610)
+# junto com a RealSense, e o Hokuyo traseiro caia sem parar la (EMI/energia).
+# Hokuyo frontal - porta 2 do hub USB que esta na porta 5 do PC
+SUBSYSTEM=="tty", ATTRS{idVendor}=="15d1", ATTRS{idProduct}=="0000", KERNELS=="*-5.2", SYMLINK+="hokuyo_front", MODE="0666"
+
+# Hokuyo traseiro - porta 3 do hub USB que esta na porta 5 do PC
+SUBSYSTEM=="tty", ATTRS{idVendor}=="15d1", ATTRS{idProduct}=="0000", KERNELS=="*-5.3", SYMLINK+="hokuyo_back", MODE="0666"
+
+# ---------------------------------------------------------------------------
+# Placa de motor STM32 - identificada pelo serial unico do chip, nao depende
+# de porta fisica.
+# ---------------------------------------------------------------------------
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{serial}=="014E76794D37", SYMLINK+="stm_controller", MODE="0666"
+
+# ---------------------------------------------------------------------------
+# Unidades com Arduino CH340 (1a86:7523) em vez da STM32: motor e IMU usam o
+# mesmo chip, entao sao diferenciados pela porta do hub.
+# ---------------------------------------------------------------------------
+# Arduino motors_controller - porta 4 do hub que esta na porta 1 do PC
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", KERNELS=="*-1.4", SYMLINK+="stm_controller", MODE="0666"
+
+# IMU - porta 2 do hub que esta na porta 1 do PC
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", KERNELS=="*-1.2", SYMLINK+="arduino_imu", MODE="0666"
