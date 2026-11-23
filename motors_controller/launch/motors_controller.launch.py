@@ -74,7 +74,8 @@ def generate_launch_description():
         parameters=[
             {'beep_period_s': 5.0},
             {'beep_freq_hz': 2000.0},
-            {'volume': 0.6},
+            {'volume': 1.0},
+            {'force_max_volume': True},  # poe a saida de audio do PC em 100% antes de tocar
             {'startup_sound': True},  # 3 notas quando a base (STM32) conecta
         ]
     )

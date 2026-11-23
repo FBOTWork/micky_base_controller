@@ -51,7 +51,9 @@ class BatteryAlarm(Node):
         super().__init__("battery_alarm_node")
         self.periodo = float(self.declare_parameter("beep_period_s", 5.0).value)
         freq = float(self.declare_parameter("beep_freq_hz", 2000.0).value)
-        volume = float(self.declare_parameter("volume", 0.6).value)
+        volume = float(self.declare_parameter("volume", 1.0).value)
+        # antes de tocar: tira o mudo e poe a saida de audio do PC em 100%
+        self.force_max_volume = bool(self.declare_parameter("force_max_volume", True).value)
         test_on_start = bool(self.declare_parameter("test_on_start", False).value)
         self.startup_sound = bool(self.declare_parameter("startup_sound", True).value)
         self.base_timeout = float(self.declare_parameter("base_timeout_s", 3.0).value)
@@ -109,13 +111,26 @@ class BatteryAlarm(Node):
         if self.baixa:
             self.tocar()
 
+    def volume_maximo(self):
+        if not self.force_max_volume or not shutil.which("pactl"):
+            return
+        for args in (["set-sink-mute", "@DEFAULT_SINK@", "0"],
+                     ["set-sink-volume", "@DEFAULT_SINK@", "100%"]):
+            try:
+                subprocess.run(["pactl"] + args, timeout=2,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                return
+
     def tocar(self, wav=None):
         if self.proc is not None and self.proc.poll() is None:
             return  # ainda tocando o anterior
+        self.volume_maximo()
         while self.players:
             try:
                 self.proc = subprocess.Popen(
-                    [self.players[0], wav or self.wav],
+                    [self.players[0]] + (["--volume=65536"] if self.players[0] == "paplay" else [])
+                    + [wav or self.wav],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
             except OSError as e:
