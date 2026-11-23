@@ -188,12 +188,15 @@ void Receber_Dados_USB(uint8_t* Buf, uint32_t Len) {
     }
 }
 
+// Pinos e invert_dir conferidos roda por roda com o robo suspenso (2026-11-23).
+// Se trocar driver ou fiacao, confira de novo: canal por canal (qual roda gira) e
+// o sentido com vx > 0.
 void Motores_Init(void) {
-    motorFL.port_pul = GPIOB; motorFL.pin_pul = GPIO_PIN_15;
-    motorFL.port_dir = GPIOB; motorFL.pin_dir = GPIO_PIN_14; motorFL.invert_dir = true;
+    motorFL.port_pul = GPIOB; motorFL.pin_pul = GPIO_PIN_6;
+    motorFL.port_dir = GPIOB; motorFL.pin_dir = GPIO_PIN_5; motorFL.invert_dir = true;
 
-    motorFR.port_pul = GPIOB; motorFR.pin_pul = GPIO_PIN_6;
-    motorFR.port_dir = GPIOB; motorFR.pin_dir = GPIO_PIN_5; motorFR.invert_dir = false;
+    motorFR.port_pul = GPIOB; motorFR.pin_pul = GPIO_PIN_15;
+    motorFR.port_dir = GPIOB; motorFR.pin_dir = GPIO_PIN_14; motorFR.invert_dir = false;
 
     motorRL.port_pul = GPIOB; motorRL.pin_pul = GPIO_PIN_13;
     motorRL.port_dir = GPIOB; motorRL.pin_dir = GPIO_PIN_12; motorRL.invert_dir = true;
