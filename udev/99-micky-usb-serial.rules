@@ -40,6 +40,9 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="15d1", ATTRS{idProduct}=="0000", KERNELS=="*
 # de porta fisica.
 # ---------------------------------------------------------------------------
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{serial}=="014E76794D37", SYMLINK+="stm_controller", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{serial}=="0150516F4D37", SYMLINK+="stm_controller", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{serial}=="8D86108A5748", SYMLINK+="stm_controller", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{serial}=="00548A754D37", SYMLINK+="stm_controller", MODE="0666"
 
 # ---------------------------------------------------------------------------
 # Unidades com Arduino CH340 (1a86:7523) em vez da STM32: motor e IMU usam o

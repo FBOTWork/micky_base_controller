@@ -25,6 +25,8 @@ setup(
         'console_scripts': [
         'inverse_kinematic = motors_controller.inverse_kinematic:main',
         'imu_odom_node = motors_controller.imu_odom_node:main',
+        'arm_estop = motors_controller.arm_estop:main',
+        'battery_alarm = motors_controller.battery_alarm:main',
         ],
     },
 )

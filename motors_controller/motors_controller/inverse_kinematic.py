@@ -3,6 +3,8 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import Imu
+from std_msgs.msg import Bool, Float32
+from rclpy.qos import QoSProfile, DurabilityPolicy
 import serial
 import os
 import glob
@@ -11,6 +13,8 @@ import math
 
 
 class InverseKinematic(Node):
+    serial_erro = False
+
     def __init__(self):
         super().__init__("inverse_kinematic_node")
 
@@ -70,10 +74,14 @@ class InverseKinematic(Node):
         self.ACCEL_CALIB_SAMPLES_N = 50
         self.accel_x_bias = 0.0
 
-        self.declare_parameter("motor_port", "/dev/base_controller")
+        self.declare_parameter("motor_port", "/dev/stm_controller")
         self.declare_parameter("motor_baud", 115200)
         self.declare_parameter("imu_front_frame_id", "imu_front_link")
         self.declare_parameter("imu_rear_frame_id", "imu_rear_link")
+        # bateria: V_bateria = V_pino_PB0 * battery_scale (calibrado: 40,2 V -> 1835 mV no pino)
+        self.declare_parameter("battery_scale", 21.91)
+        self.declare_parameter("battery_low_v", 36.0)   # abaixo disso (por 5 s): buzzer + LED piscando
+        self.declare_parameter("battery_ok_v", 37.0)    # acima disso (por 5 s): alarme desliga
 
         motor_port = self.get_parameter("motor_port").get_parameter_value().string_value
         motor_baud = self.get_parameter("motor_baud").get_parameter_value().integer_value
@@ -91,8 +99,27 @@ class InverseKinematic(Node):
             "IMU_R": self.create_publisher(Imu, "/imu/rear/data_raw", 10),
         }
 
+        # transient_local: quem inscrever depois ja recebe o estado atual do botao
+        self.estop = None
+        self.estop_pub = self.create_publisher(
+            Bool, "/emergency_stop", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+        # bateria medida pela STM (PB0): tensao em V e alarme (limites/histerese aplicados no firmware)
+        self.battery_low = None
+        self.battery_cfg = "BATCFG:{:.4f},{:.2f},{:.2f}\n".format(
+            self.get_parameter("battery_scale").value,
+            self.get_parameter("battery_low_v").value,
+            self.get_parameter("battery_ok_v").value)
+        self.battery_pub = self.create_publisher(Float32, "/battery_voltage", 10)
+        self.battery_adc_pub = self.create_publisher(Float32, "/battery_adc_mv", 10)  # tensao crua no pino, para calibrar
+        self.battery_low_pub = self.create_publisher(
+            Bool, "/battery_low", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
         self.watchdog_timer = self.create_timer(0.1, self.watchdog_check)
         self.imu_read_timer = self.create_timer(0.02, self.read_imu_serial)
+        # reenvia a calibracao da bateria (o STM perde ao resetar/reconectar)
+        self.battery_cfg_timer = self.create_timer(2.0, self.send_battery_cfg)
+        self.send_battery_cfg()
 
     def find_serial_port(self, preferred_port):
         self.get_logger().info(f"Aguardando a porta {preferred_port} conectar...")
@@ -116,7 +143,24 @@ class InverseKinematic(Node):
                 port = self.find_serial_port(port)
         raise SystemExit
 
+    def reconectar_serial(self):
+        # STM32 re-enumerou na USB: reabre a porta em vez de derrubar o no
+        port, baud = self.motor_serial.port, self.motor_serial.baudrate
+        try:
+            self.motor_serial.close()
+        except Exception:
+            pass
+        self.imu_rx_buffer = bytearray()
+        self.imu_valid = False
+        self.get_logger().warn("Serial do STM32 caiu; reconectando...")
+        self.motor_serial = self.open_serial(self.find_serial_port(port), baud)
+        self.serial_erro = False
+        self.get_logger().info(f"STM32 reconectado em {self.motor_serial.port}")
+
     def read_imu_serial(self):
+        if self.serial_erro:
+            self.reconectar_serial()
+            return
         try:
             available = self.motor_serial.in_waiting
             if available:
@@ -136,13 +180,49 @@ class InverseKinematic(Node):
             if len(self.imu_rx_buffer) > self.IMU_RX_BUFFER_LIMIT:
                 self.imu_rx_buffer.clear()
                 self.get_logger().warn("Buffer serial da IMU excedeu o limite; dados descartados.")
-        except serial.SerialException as exc:
+        except (serial.SerialException, OSError) as exc:
             self.imu_valid = False
             self.get_logger().warn(f"Erro lendo IMU pela serial do STM32: {exc}", throttle_duration_sec=5.0)
+            self.serial_erro = True
 
     def process_imu_line(self, line):
         if line.startswith("STATUS:"):
             self.get_logger().info(f"STM32 {line}", throttle_duration_sec=5.0)
+            return
+
+        if line.startswith("ESTOP:"):
+            ativo = line.endswith("1")
+            if ativo != self.estop:  # None no inicio: sempre publica o primeiro estado
+                self.estop = ativo
+                self.estop_pub.publish(Bool(data=ativo))
+                self.get_logger().warn("EMERGENCIA ACIONADA" if ativo else "Emergencia liberada")
+                self.heading_locked = False
+            return
+
+        if line.startswith("BAT:"):
+            try:
+                campos = line[4:].split(",")
+                volts, alarme = campos[0], campos[1]
+                self.battery_pub.publish(Float32(data=float(volts)))
+                if len(campos) > 2:
+                    self.battery_adc_pub.publish(Float32(data=float(campos[2])))
+                estado = alarme.strip()
+                baixa = estado == "1"
+            except (ValueError, IndexError):
+                self.get_logger().warn(f"Linha de bateria invalida: {line}", throttle_duration_sec=5.0)
+                return
+            ausente = estado == "2"  # STM le < 10 V: bateria desconectada (so USB)
+            if ausente != getattr(self, "battery_absent", None):
+                self.battery_absent = ausente
+                if ausente:
+                    self.get_logger().warn(f"Bateria desconectada ({volts} V no ADC)")
+                else:
+                    self.get_logger().info(f"Bateria conectada ({volts} V)")
+            if baixa != self.battery_low:  # None no inicio: sempre publica o primeiro estado
+                self.battery_low = baixa
+                self.battery_low_pub.publish(Bool(data=baixa))
+                if not ausente:
+                    self.get_logger().warn(f"BATERIA BAIXA ({volts} V)" if baixa else f"Bateria ok ({volts} V)")
             return
 
         prefixo, separador, payload = line.partition(":")
@@ -241,12 +321,22 @@ class InverseKinematic(Node):
         v_rr = vx + vy - (vw * L)
         return v_fl, v_fr, v_rl, v_rr
 
+    def send_battery_cfg(self):
+        if self.serial_erro:
+            return
+        try:
+            self.motor_serial.write(self.battery_cfg.encode("utf-8"))
+        except Exception as e:
+            self.get_logger().warn(f"Erro enviando calibracao da bateria: {e}")
+            self.serial_erro = True
+
     def send_serial(self, v_fl, v_fr, v_rl, v_rr):
         comando = f"{v_fl:.3f},{v_fr:.3f},{v_rl:.3f},{v_rr:.3f}\n"
         try:
             self.motor_serial.write(comando.encode("utf-8"))
         except Exception as e:
             self.get_logger().warn(f"Erro na serial do motor: {e}")
+            self.serial_erro = True
 
     def calcular_correcao_heading(self, vw_comandado, dt):
         imu_pronta = (
@@ -287,6 +377,8 @@ class InverseKinematic(Node):
         return (self.KP_YAW * erro) + (self.KI_YAW * self.yaw_integral) + (self.KD_YAW * derivada)
 
     def cmd_vel_callback(self, msg):
+        if self.estop:
+            return  # o STM32 ja parou e ignora comandos; nao acumula estado de heading
         now = self.get_clock().now()
         dt = (now - self.last_cmd_dt_time).nanoseconds / 1e9
         dt = dt if 0.0 < dt < 0.5 else 0.02

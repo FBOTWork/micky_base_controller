@@ -26,7 +26,11 @@ def generate_launch_description():
             {'motor_port': '/dev/stm_controller'},
             {'motor_baud': 115200},
             {'imu_front_frame_id': 'imu_front_link'},
-            {'imu_rear_frame_id': 'imu_rear_link'}
+            {'imu_rear_frame_id': 'imu_rear_link'},
+            # bateria (PB0): V = V_pino * battery_scale; alarme abaixo de low_v, desliga acima de ok_v
+            {'battery_scale': 21.91},
+            {'battery_low_v': 36.0},
+            {'battery_ok_v': 37.0},
         ]
 
     )
@@ -54,6 +58,27 @@ def generate_launch_description():
         output='screen',
     )
 
+    arm_estop_node = Node(
+        package='motors_controller',
+        executable='arm_estop',
+        name='arm_estop_node',
+        output='screen',
+    )
+
+    # bateria baixa: bipa no alto-falante do PC (o buzzer da placa foi desativado)
+    battery_alarm_node = Node(
+        package='motors_controller',
+        executable='battery_alarm',
+        name='battery_alarm_node',
+        output='screen',
+        parameters=[
+            {'beep_period_s': 5.0},
+            {'beep_freq_hz': 2000.0},
+            {'volume': 0.6},
+            {'startup_sound': True},  # 3 notas quando a base (STM32) conecta
+        ]
+    )
+
     rviz_node = Node(
         package='rviz2',
         executable='rviz2',
@@ -74,5 +99,7 @@ def generate_launch_description():
         imu_front_tf_node,
         imu_rear_tf_node,
         imu_odom_node,
+        arm_estop_node,
+        battery_alarm_node,
         rviz_node
     ])
