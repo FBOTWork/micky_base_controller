@@ -30,7 +30,7 @@ INC = -IInc -I$(HAL)/Inc -I$(DEPS)/cmsis_device_f1/Include \
 
 MCU    = -mcpu=cortex-m3 -mthumb
 CFLAGS = $(MCU) -DSTM32F103xB -DUSE_HAL_DRIVER $(INC) -Os -g -Wall \
-         -ffunction-sections -fdata-sections -std=gnu11
+         -ffunction-sections -fdata-sections -std=gnu11 -MMD -MP
 LDFLAGS = $(MCU) -TSTM32F103C8_FLASH.ld --specs=nano.specs --specs=nosys.specs \
           -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(TARGET).map -lm
 
@@ -60,6 +60,9 @@ test:
 	mkdir -p $(BUILD)/host
 	gcc -O2 -Wall -fPIC -shared -DMOV_HOST -IInc Src/movimento.c -lm -o $(BUILD)/host/libmovimento.so
 	python3 test/test_movimento.py
+
+# dependencias dos .h (geradas por -MMD): mudar um header recompila quem o inclui
+-include $(OBJS:.o=.d)
 
 clean:
 	rm -rf $(BUILD)
