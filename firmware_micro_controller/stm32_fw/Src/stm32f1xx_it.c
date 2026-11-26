@@ -1,7 +1,6 @@
 #include "main.h"
 
 extern PCD_HandleTypeDef hpcd_USB_FS;
-extern TIM_HandleTypeDef htim3;
 
 void NMI_Handler(void) { while (1) {} }
 void HardFault_Handler(void) { Error_Handler(); }
@@ -15,6 +14,7 @@ void PendSV_Handler(void) {}
 void SysTick_Handler(void)
 {
   HAL_IncTick();
+  Controle_Tick_1kHz();   /* rampas, emergencia, LED (prioridade mais baixa) */
 }
 
 void USB_LP_CAN1_RX0_IRQHandler(void)
@@ -22,7 +22,8 @@ void USB_LP_CAN1_RX0_IRQHandler(void)
   HAL_PCD_IRQHandler(&hpcd_USB_FS);
 }
 
+/* 50 kHz, prioridade 0: so pulsos. Sem HAL_TIM_IRQHandler (economiza ciclos a cada 20 us). */
 void TIM3_IRQHandler(void)
 {
-  HAL_TIM_IRQHandler(&htim3);
+  if (TIM3->SR & TIM_SR_UIF) Passos_ISR();
 }

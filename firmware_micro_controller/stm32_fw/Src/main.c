@@ -4,10 +4,10 @@
   * @brief   Micky - STM32F103C8T6 (base)
   *
   *   - 4 motores de passo (PUL/DIR em PB3..PB6, PB12..PB15)
-  *   - IMU dianteira: I2C1 remap PB8 (SCL) / PB9 (SDA)
-  *   - IMU traseira:  I2C2 PB10 (SCL) / PB11 (SDA)
+  *   - Sem IMU (as MPU6050 em I2C1/I2C2 foram retiradas do firmware em 2026-11-26;
+  *     PB8..PB11 ficam livres)
   *   - Botao de emergencia NF: PA7 (outro terminal no GND, pull-up interno)
-  *   - Medida da bateria (ADC): PB0 (ADC12_IN8), 0..3,3 V
+  *   - Medida da bateria (ADC): PB0 (ADC12_IN8), 0..3,3 V (liga/desliga em BATERIA_HABILITADA)
   *   - LED: PB1  -> aceso = emergencia; piscando = bateria baixa
   *   - Buzzer: PA4 (DESATIVADO: BUZZER_HABILITADO 0; o alarme toca no PC) -> bipa com bateria baixa (onda quadrada ~2,5 kHz: serve
   *     para buzzer passivo; para ativo, BUZZER_PASSIVO 0)
@@ -17,12 +17,16 @@
   *                "BATCFG:escala,baixa_V,ok_V\n"           calibracao da bateria
   *                "BUZZ:ms[,hz]\n"                         bipe de teste (max 2000 ms);
   *                                                         hz=0 liga o pino direto (sem tom)
-  *   STM -> ROS : "IMU_F:qx,qy,qz,qw,gx,gy,gz,ax,ay,az;\n" (50 Hz)
-  *                "IMU_R:..."                              (50 Hz)
-  *                "ESTOP:0\n" / "ESTOP:1\n"                (na mudanca + a cada 200 ms)
+  *   STM -> ROS : "ESTOP:0\n" / "ESTOP:1\n"                (na mudanca + a cada 200 ms)
   *                "BAT:volts,estado,pino_mV\n"             (2 Hz) estado: 0 ok, 1 baixa,
-  *                                                         2 desconectada (< BAT_AUSENTE_V)
-  *                "STATUS:...\n"                           (1 Hz, so log)
+  *                                                         2 desconectada (< BAT_AUSENTE_V),
+  *                                                         3 medidor desativado (BATERIA_HABILITADA 0)
+  *                "STATUS:...\n"                           (1 Hz, so log; inclui carga da CPU)
+  *
+  * Tempo real:
+  *   TIM3 50 kHz (prioridade 0): so gera os pulsos (acumulador de fase, sem float).
+  *   SysTick 1 kHz (prioridade mais baixa): rampas, emergencia, LED/buzzer.
+  *   Loop principal: comandos USB, bateria, envio de linhas.
   *
   * Emergencia: botao NF ligado ao GND. Solto = contato fechado = PA7 em 0 V.
   * Apertado (ou fio rompido) = PA7 vai a 3,3 V pelo pull-up = EMERGENCIA.
@@ -39,6 +43,7 @@
 #include "main.h"
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
+#include "movimento.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -46,45 +51,21 @@
 #include <math.h>
 #include <stdbool.h>
 
-I2C_HandleTypeDef hi2c1;
-I2C_HandleTypeDef hi2c2;
+/* ================================================================ Configuracao */
+/* Medidor de tensao da bateria (PB0, ADC).
+ *   1 = mede a bateria: LED pisca e o PC apita com bateria baixa.
+ *   0 = desligado: nao le o ADC, nunca acusa bateria baixa; a linha BAT vai com estado 3
+ *       (o no ROS avisa uma vez que o medidor esta desativado). */
+#define BATERIA_HABILITADA 0
+
 TIM_HandleTypeDef htim3;
 ADC_HandleTypeDef hadc1;
 
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM3_Init(void);
-static void MX_I2C1_Init(void);
-static void MX_I2C2_Init(void);
 static void MX_ADC1_Init(void);
 static void USB_Forcar_Reenumeracao(void);
-
-/* ---------------------------------------------------------------- MPU6050 */
-#define MPU6050_ADDR         0xD0 // Endereço padrão (AD0 = GND)
-#define SMPLRT_DIV_REG       0x19
-#define CONFIG_REG           0x1A
-#define GYRO_CONFIG_REG      0x1B
-#define ACCEL_CONFIG_REG     0x1C
-#define PWR_MGMT_1_REG       0x6B
-#define ACCEL_XOUT_H_REG     0x3B
-#define WHO_AM_I_REG         0x75
-
-typedef struct {
-    I2C_HandleTypeDef* hi2c;
-    uint8_t i2c_addr;
-    float ax, ay, az;
-    float gx, gy, gz;
-    float gyro_z_bias;
-    float roll, pitch, yaw;
-    uint8_t whoami;
-    uint32_t falhas;
-    const char* prefix;
-} MPU_State;
-
-MPU_State imuFront = {.hi2c = &hi2c1, .i2c_addr = MPU6050_ADDR, .prefix = "IMU_F"};
-MPU_State imuRear  = {.hi2c = &hi2c2, .i2c_addr = MPU6050_ADDR, .prefix = "IMU_R"};
-
-uint32_t imu_recuperacoes = 0;
 
 /* ---------------------------------------------------------------- Pinos novos */
 #define ESTOP_PORT    GPIOA
@@ -135,26 +116,20 @@ volatile uint16_t buzzerMeioPeriodoTeste = 10;     // do comando BUZZ (0 = nivel
 volatile bool buzzerLigado = false;
 
 /* ---------------------------------------------------------------- Motores */
-#define PULSOS_POR_REV 1600.0f
-#define VELOCIDADE_MAX 4000.0f
-#define ACELERACAO 600.0f
-#define ACELERACAO_PARADA 2000.0f
-#define RAIO_RODA 0.05f
-#define PI 3.14159265359f
-#define STEPS_POR_METRO (PULSOS_POR_REV / (2.0f * PI * RAIO_RODA))
+// Velocidades, aceleracoes e rampa sincronizada: Inc/movimento.h e Src/movimento.c
 #define FREQ_TIMER 50000.0f
 #define FASE_POR_HZ (4294967296.0f / FREQ_TIMER)
 
 typedef struct {
     GPIO_TypeDef* port_pul; uint16_t pin_pul;
     GPIO_TypeDef* port_dir; uint16_t pin_dir;
-    float target_speed, current_speed, acceleration;
-    uint32_t step_phase; volatile uint32_t step_increment;
-    int direction; bool invert_dir;
+    volatile uint32_t step_phase; volatile uint32_t step_increment;
+    volatile int direction; bool invert_dir;
 } StepperMotor;
 
 StepperMotor motorFL, motorFR, motorRL, motorRR;
 StepperMotor* const motores[4] = {&motorFL, &motorFR, &motorRL, &motorRR};
+Movimento mov;   // alvo/atual das 4 rodas (mesma ordem de motores[])
 
 #define SERIAL_TIMEOUT_MS 500
 uint32_t ultimoComandoValido = 0;
@@ -205,29 +180,15 @@ void Motores_Init(void) {
     motorRR.port_dir = GPIOB; motorRR.pin_dir = GPIO_PIN_4; motorRR.invert_dir = false;
 }
 
-void Aplicar_Movimento(StepperMotor* motor, float velocidade_linear) {
-    float vel_passos = velocidade_linear * STEPS_POR_METRO;
-    if (vel_passos > VELOCIDADE_MAX) vel_passos = VELOCIDADE_MAX;
-    if (vel_passos < -VELOCIDADE_MAX) vel_passos = -VELOCIDADE_MAX;
-
-    if ((vel_passos * motor->current_speed < 0) || vel_passos == 0) {
-        motor->acceleration = ACELERACAO_PARADA;
-    } else {
-        motor->acceleration = ACELERACAO;
-    }
-    motor->target_speed = vel_passos;
-}
-
 void Parar_Robo(void) {
-    for (int i = 0; i < 4; i++) Aplicar_Movimento(motores[i], 0.0f);
+    Mov_Parar(&mov);
 }
 
 // Parada imediata (emergencia): zera tudo sem rampa. Chamado na interrupcao.
 static void Parar_Motores_Agora(void) {
+    Mov_Parada_Imediata(&mov);
     for (int i = 0; i < 4; i++) {
         StepperMotor* m = motores[i];
-        m->target_speed = 0.0f;
-        m->current_speed = 0.0f;
         m->step_increment = 0;
         m->direction = 0;
     }
@@ -280,208 +241,89 @@ static void Sinalizacao_Tick_1kHz(void) {
 #endif
 }
 
-// Processamento de rampas (1 kHz)
+// Rampa sincronizada (1 kHz, no SysTick; o TIM3 pode interromper a qualquer momento)
 void Processar_Rampas_1kHz(void) {
-    const float dt = 0.001f;
+    Mov_Tick(&mov, 0.001f);
 
     for (int i = 0; i < 4; i++) {
         StepperMotor* m = motores[i];
-        float max_delta = m->acceleration * dt;
+        float v = mov.atual[i];
 
-        if (fabsf(m->target_speed - m->current_speed) <= max_delta) {
-            m->current_speed = m->target_speed;
-        } else if (m->target_speed > m->current_speed) {
-            m->current_speed += max_delta;
-        } else {
-            m->current_speed -= max_delta;
+        int dir = (v > 0.0f) - (v < 0.0f);
+        if (dir != 0 && dir != m->direction) {
+            // Troca de sentido: zera a fase para o proximo pulso so sair depois de 1/velocidade
+            // (garante o tempo de preparo do DIR no driver, que pede alguns us antes do PUL)
+            m->step_increment = 0;
+            m->step_phase = 0;
+            bool alto = (dir > 0) != m->invert_dir;
+            m->port_dir->BSRR = alto ? m->pin_dir : ((uint32_t)m->pin_dir << 16);
         }
+        m->direction = dir;
 
-        if (m->current_speed > 0.0f) {
-            if (m->direction != 1) {
-                HAL_GPIO_WritePin(m->port_dir, m->pin_dir, m->invert_dir ? GPIO_PIN_RESET : GPIO_PIN_SET);
-                m->direction = 1;
-            }
-        } else if (m->current_speed < 0.0f) {
-            if (m->direction != -1) {
-                HAL_GPIO_WritePin(m->port_dir, m->pin_dir, m->invert_dir ? GPIO_PIN_SET : GPIO_PIN_RESET);
-                m->direction = -1;
-            }
-        } else {
-            m->direction = 0;
-        }
-
-        m->step_increment = (uint32_t)(fabsf(m->current_speed) * FASE_POR_HZ);
+        m->step_increment = (uint32_t)(fabsf(v) * FASE_POR_HZ);
     }
 }
 
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
-    if (htim->Instance == TIM3) {
-        GPIOB->BRR = GPIO_PIN_3 | GPIO_PIN_6 | GPIO_PIN_13 | GPIO_PIN_15;
+/* ---------------------------------------------------------------- Medida de carga (DWT)
+ * Ciclos de 72 MHz gastos nas interrupcoes de tempo real. Vai na linha STATUS para
+ * conferir que o TIM3 cabe folgado nos 20 us (1440 ciclos) entre pulsos. */
+volatile uint32_t isrPassosMax = 0, isrPassosSoma = 0;
+volatile uint32_t tickMax = 0, tickSoma = 0;
+static volatile bool controleAtivo = false;   // SysTick so mexe nos motores depois do init
 
-        for (int i = 0; i < 4; i++) {
-            StepperMotor* m = motores[i];
-            uint32_t anterior = m->step_phase;
-            m->step_phase = anterior + m->step_increment;
-            if (m->step_phase < anterior) {
-                m->port_pul->BSRR = m->pin_pul;
-            }
-        }
+static void DWT_Init(void) {
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
 
-#if BUZZER_PASSIVO
-        static uint16_t divisor_buzzer = 0;
-        if (buzzerLigado && buzzerMeioPeriodo == 0) {
-            BUZZER_PORT->BSRR = BUZZER_PIN;          // modo direto: pino em 3,3 V
-        } else if (buzzerLigado) {
-            if (++divisor_buzzer >= buzzerMeioPeriodo) {
-                divisor_buzzer = 0;
-                BUZZER_PORT->ODR ^= BUZZER_PIN;
-            }
-        } else {
-            BUZZER_PORT->BRR = BUZZER_PIN;
+// TIM3 a 50 kHz (prioridade 0): so pulsos. Chamado direto do TIM3_IRQHandler, sem HAL.
+// Pulso: sobe neste tick e desce no proximo (20 us em nivel alto).
+#define PUL_MASK (GPIO_PIN_3 | GPIO_PIN_6 | GPIO_PIN_13 | GPIO_PIN_15)
+void Passos_ISR(void) {
+    uint32_t t0 = DWT->CYCCNT;
+    TIM3->SR = ~TIM_SR_UIF;
+    GPIOB->BRR = PUL_MASK;
+
+    uint32_t subir = 0;
+    for (int i = 0; i < 4; i++) {
+        StepperMotor* m = motores[i];
+        uint32_t anterior = m->step_phase;
+        uint32_t fase = anterior + m->step_increment;
+        m->step_phase = fase;
+        if (fase < anterior) subir |= m->pin_pul;
+    }
+    if (subir) GPIOB->BSRR = subir;
+
+#if BUZZER_HABILITADO && BUZZER_PASSIVO
+    static uint16_t divisor_buzzer = 0;
+    if (buzzerLigado && buzzerMeioPeriodo == 0) {
+        BUZZER_PORT->BSRR = BUZZER_PIN;          // modo direto: pino em 3,3 V
+    } else if (buzzerLigado) {
+        if (++divisor_buzzer >= buzzerMeioPeriodo) {
+            divisor_buzzer = 0;
+            BUZZER_PORT->ODR ^= BUZZER_PIN;
         }
+    } else {
+        BUZZER_PORT->BRR = BUZZER_PIN;
+    }
 #endif
 
-        static uint8_t divisor_rampa = 0;
-        if (++divisor_rampa >= 50) {
-            divisor_rampa = 0;
-            Processar_Rampas_1kHz();
-            Estop_Tick_1kHz();       // depois da rampa: com emergencia, zera o que a rampa calculou
-            Sinalizacao_Tick_1kHz();
-        }
-    }
+    uint32_t d = DWT->CYCCNT - t0;
+    isrPassosSoma += d;
+    if (d > isrPassosMax) isrPassosMax = d;
 }
 
-// Recuperação Inteligente de Barramento I2C
-void I2C_Recuperar_Barramento(MPU_State* imu) {
-    GPIO_InitTypeDef GPIO_InitStruct = {0};
-    uint16_t pin_scl, pin_sda;
-    I2C_TypeDef* i2c_inst;
-
-    if (imu->hi2c->Instance == I2C1) {
-        pin_scl = GPIO_PIN_8; pin_sda = GPIO_PIN_9;
-        i2c_inst = I2C1;
-        __HAL_RCC_I2C1_CLK_ENABLE();
-    } else {
-        pin_scl = GPIO_PIN_10; pin_sda = GPIO_PIN_11;
-        i2c_inst = I2C2;
-        __HAL_RCC_I2C2_CLK_ENABLE();
-    }
-
-    HAL_I2C_DeInit(imu->hi2c);
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-
-    // Pinos como saída open-drain para pulso manual
-    HAL_GPIO_WritePin(GPIOB, pin_scl | pin_sda, GPIO_PIN_SET);
-    GPIO_InitStruct.Pin = pin_scl | pin_sda;
-    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
-    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-    
-    for (volatile int j = 0; j < 200; j++) {}
-
-    // 9 pulsos de clock para liberar o SDA
-    for (int i = 0; i < 9; i++) {
-        HAL_GPIO_WritePin(GPIOB, pin_scl, GPIO_PIN_RESET); for (volatile int j = 0; j < 200; j++) {}
-        HAL_GPIO_WritePin(GPIOB, pin_scl, GPIO_PIN_SET);   for (volatile int j = 0; j < 200; j++) {}
-    }
-
-    // START + STOP manual
-    HAL_GPIO_WritePin(GPIOB, pin_sda, GPIO_PIN_RESET); for (volatile int j = 0; j < 200; j++) {}
-    HAL_GPIO_WritePin(GPIOB, pin_scl, GPIO_PIN_RESET); for (volatile int j = 0; j < 200; j++) {}
-    HAL_GPIO_WritePin(GPIOB, pin_scl, GPIO_PIN_SET);   for (volatile int j = 0; j < 200; j++) {}
-    HAL_GPIO_WritePin(GPIOB, pin_sda, GPIO_PIN_SET);   for (volatile int j = 0; j < 200; j++) {}
-
-    // Retorna pinos para Alternate Function Open Drain
-    GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
-    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-
-    i2c_inst->CR1 |= I2C_CR1_SWRST; 
-    for (volatile int j = 0; j < 200; j++) {}
-    i2c_inst->CR1 &= ~I2C_CR1_SWRST;
-    
-    HAL_I2C_Init(imu->hi2c);
-    imu_recuperacoes++;
-}
-
-bool MPU6050_Configurar(MPU_State* imu) {
-    uint8_t d[2];
-    if (HAL_I2C_Mem_Read(imu->hi2c, imu->i2c_addr, WHO_AM_I_REG, 1, &imu->whoami, 1, 50) != HAL_OK) {
-        imu->whoami = 0;
-        return false;
-    }
-
-    d[0] = PWR_MGMT_1_REG; d[1] = 0x00; HAL_I2C_Master_Transmit(imu->hi2c, imu->i2c_addr, d, 2, 50);
-    d[0] = SMPLRT_DIV_REG; d[1] = 0x07; HAL_I2C_Master_Transmit(imu->hi2c, imu->i2c_addr, d, 2, 50);
-    d[0] = CONFIG_REG;     d[1] = 0x03; HAL_I2C_Master_Transmit(imu->hi2c, imu->i2c_addr, d, 2, 50);
-    d[0] = GYRO_CONFIG_REG;d[1] = 0x08; HAL_I2C_Master_Transmit(imu->hi2c, imu->i2c_addr, d, 2, 50);
-    d[0] = ACCEL_CONFIG_REG;d[1]= 0x08; HAL_I2C_Master_Transmit(imu->hi2c, imu->i2c_addr, d, 2, 50);
-    return true;
-}
-
-void MPU6050_Calibrar(MPU_State* imu) {
-    if (imu->whoami == 0) return;  // IMU nao respondeu: nao perde ~5 s em timeouts no boot
-    float sum_gz = 0.0f;
-    uint8_t raw[14];
-    int amostras = 0;
-    for (int i = 0; i < 200; i++) {
-        uint8_t reg = ACCEL_XOUT_H_REG;
-        if (HAL_I2C_Master_Transmit(imu->hi2c, imu->i2c_addr, &reg, 1, 20) == HAL_OK &&
-            HAL_I2C_Master_Receive(imu->hi2c, imu->i2c_addr, raw, 14, 20) == HAL_OK) {
-            int16_t gz_raw = (int16_t)(raw[12] << 8 | raw[13]);
-            sum_gz += (gz_raw / 65.5f) * (PI / 180.0f);
-            amostras++;
-        }
-        HAL_Delay(5);
-    }
-    imu->gyro_z_bias = amostras > 0 ? sum_gz / amostras : 0.0f;
-}
-
-void MPU6050_Init(void) {
-    HAL_Delay(100);
-    
-    if (!MPU6050_Configurar(&imuFront)) { I2C_Recuperar_Barramento(&imuFront); MPU6050_Configurar(&imuFront); }
-    if (!MPU6050_Configurar(&imuRear))  { I2C_Recuperar_Barramento(&imuRear);  MPU6050_Configurar(&imuRear); }
-
-    MPU6050_Calibrar(&imuFront);
-    MPU6050_Calibrar(&imuRear);
-}
-
-bool MPU6050_Read(MPU_State* imu, float dt) {
-    uint8_t raw[14];
-    uint8_t reg = ACCEL_XOUT_H_REG;
-    
-    if (HAL_I2C_Master_Transmit(imu->hi2c, imu->i2c_addr, &reg, 1, 5) != HAL_OK ||
-        HAL_I2C_Master_Receive(imu->hi2c, imu->i2c_addr, raw, 14, 5) != HAL_OK) {
-        
-        imu->gx = 0.0f; imu->gy = 0.0f; imu->gz = 0.0f;
-        imu->falhas++;
-
-        if (imu->falhas >= 25) {
-            imu->falhas = 0;
-            I2C_Recuperar_Barramento(imu);
-            MPU6050_Configurar(imu);
-        }
-        return false;
-    }
-
-    imu->falhas = 0;
-
-    imu->ax = ((int16_t)(raw[0] << 8 | raw[1]) / 8192.0f) * 9.80665f;
-    imu->ay = ((int16_t)(raw[2] << 8 | raw[3]) / 8192.0f) * 9.80665f;
-    imu->az = ((int16_t)(raw[4] << 8 | raw[5]) / 8192.0f) * 9.80665f;
-    imu->gx = ((int16_t)(raw[8] << 8 | raw[9]) / 65.5f) * (PI / 180.0f);
-    imu->gy = ((int16_t)(raw[10] << 8 | raw[11]) / 65.5f) * (PI / 180.0f);
-    imu->gz = (((int16_t)(raw[12] << 8 | raw[13]) / 65.5f) * (PI / 180.0f)) - imu->gyro_z_bias;
-
-    imu->roll = atan2f(imu->ay, imu->az);
-    imu->pitch = atan2f(-imu->ax, sqrtf(imu->ay * imu->ay + imu->az * imu->az));
-
-    imu->yaw += imu->gz * dt;
-    if (imu->yaw > PI) imu->yaw -= 2.0f * PI;
-    else if (imu->yaw < -PI) imu->yaw += 2.0f * PI;
-
-    return true;
+// SysTick a 1 kHz (prioridade mais baixa): chamado do SysTick_Handler depois do HAL_IncTick
+void Controle_Tick_1kHz(void) {
+    if (!controleAtivo) return;
+    uint32_t t0 = DWT->CYCCNT;
+    Processar_Rampas_1kHz();
+    Estop_Tick_1kHz();       // depois da rampa: com emergencia, zera o que a rampa calculou
+    Sinalizacao_Tick_1kHz();
+    uint32_t d = DWT->CYCCNT - t0;   // inclui o tempo que o TIM3/USB interromperam
+    tickSoma += d;
+    if (d > tickMax) tickMax = d;
 }
 
 // Transmissão para o nó ROS
@@ -508,54 +350,6 @@ extern USBD_HandleTypeDef hUsbDeviceFS;
 static bool USB_Livre(void) {
     USBD_CDC_HandleTypeDef* hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceFS.pClassData;
     return hcdc != NULL && hcdc->TxState == 0;
-}
-
-void Publicar_Status_IMU_USB(void) {
-    if (!USB_Livre()) return;
-
-    static char msg[128];
-    int len = snprintf(msg, sizeof(msg),
-                       "STATUS:F_who=0x%02X,F_fail=%lu,R_who=0x%02X,R_fail=%lu,rec=%lu\n",
-                       imuFront.whoami, (unsigned long)imuFront.falhas,
-                       imuRear.whoami, (unsigned long)imuRear.falhas,
-                       (unsigned long)imu_recuperacoes);
-    if (len > 0 && (size_t)len < sizeof(msg)) CDC_Transmit_FS((uint8_t*)msg, (uint16_t)len);
-}
-
-void Publicar_IMU_USB(MPU_State* imu) {
-    if (!USB_Livre()) return;
-
-    float cy = cosf(imu->yaw * 0.5f);
-    float sy = sinf(imu->yaw * 0.5f);
-    float cp = cosf(imu->pitch * 0.5f);
-    float sp = sinf(imu->pitch * 0.5f);
-    float cr = cosf(imu->roll * 0.5f);
-    float sr = sinf(imu->roll * 0.5f);
-
-    float qw = cr * cp * cy + sr * sp * sy;
-    float qx = sr * cp * cy - cr * sp * sy;
-    float qy = cr * sp * cy + sr * cp * sy;
-    float qz = cr * cp * sy - sr * sp * cy;
-
-    const float valores[10] = {qx, qy, qz, qw, imu->gx, imu->gy, imu->gz, imu->ax, imu->ay, imu->az};
-    char campos[10][16];
-    for (unsigned int i = 0; i < 10; i++) {
-        uint32_t escala = i < 7 ? 10000U : 100U;
-        unsigned int casas_decimais = i < 7 ? 4U : 2U;
-        if (!Formatar_Valor_Fixo(campos[i], sizeof(campos[i]), valores[i],
-                                 escala, casas_decimais)) {
-            return;
-        }
-    }
-
-    static char msg[128];
-    int len = snprintf(msg, sizeof(msg),
-                       "%s:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s;\n",
-                       imu->prefix, campos[0], campos[1], campos[2], campos[3], campos[4],
-                       campos[5], campos[6], campos[7], campos[8], campos[9]);
-    if (len > 0 && (size_t)len < sizeof(msg)) {
-        CDC_Transmit_FS((uint8_t*)msg, (uint16_t)len);
-    }
 }
 
 /* ---------------------------------------------------------------- Envio de linhas */
@@ -588,6 +382,13 @@ static uint16_t Ler_ADC(uint32_t canal) {
 }
 
 static void Bateria_Atualizar(uint32_t agora) {
+#if !BATERIA_HABILITADA
+    (void)agora;
+    batBaixa = false;
+    batAusente = false;
+    batVolts = 0.0f;
+    return;
+#endif
     float mv = Ler_ADC(ADC_CHANNEL_8) * (ADC_VREF_MV / 4095.0f);
     if (batPinoMv < 0.0f) batPinoMv = mv;
     else batPinoMv += BAT_FILTRO_ALFA * (mv - batPinoMv);
@@ -615,7 +416,8 @@ static void Publicar_Bateria_USB(void) {
     char volts[16];
     if (!Formatar_Valor_Fixo(volts, sizeof(volts), batVolts, 100U, 2U)) return;
     static char msg[48];
-    int len = snprintf(msg, sizeof(msg), "BAT:%s,%d,%lu\n", volts, batAusente ? 2 : (batBaixa ? 1 : 0),
+    int estado = !BATERIA_HABILITADA ? 3 : (batAusente ? 2 : (batBaixa ? 1 : 0));
+    int len = snprintf(msg, sizeof(msg), "BAT:%s,%d,%lu\n", volts, estado,
                        (unsigned long)lroundf(batPinoMv < 0.0f ? 0.0f : batPinoMv));
     Enviar_Linha(msg, len);
 }
@@ -647,10 +449,8 @@ static void Processar_Velocidades(char* linha) {
         if (vFL == 0.0f && vFR == 0.0f && vRL == 0.0f && vRR == 0.0f) {
             Parar_Robo(); roboParado = true;
         } else {
-            Aplicar_Movimento(&motorFL, vFL);
-            Aplicar_Movimento(&motorFR, vFR);
-            Aplicar_Movimento(&motorRL, vRL);
-            Aplicar_Movimento(&motorRR, vRR);
+            const float v[4] = {vFL, vFR, vRL, vRR};
+            Mov_Comando(&mov, v);
             roboParado = false;
         }
         ultimoVFL = vFL; ultimoVFR = vFR; ultimoVRL = vRL; ultimoVRR = vRR;
@@ -696,27 +496,26 @@ int main(void)
   SystemClock_Config();
   MX_GPIO_Init();
   MX_TIM3_Init();
-  MX_I2C1_Init();
-  MX_I2C2_Init();
   MX_ADC1_Init();
   USB_Forcar_Reenumeracao();
   MX_USB_DEVICE_Init();
 
   Motores_Init();
+  Mov_Init(&mov);
   estopAtivo = HAL_GPIO_ReadPin(ESTOP_PORT, ESTOP_PIN) == GPIO_PIN_SET;
   estopMudou = true;
   buzzerTesteMs = 80;                   // bipe curto: firmware novo iniciou
-  HAL_TIM_Base_Start_IT(&htim3);        // emergencia/LED/buzzer ja funcionam durante a calibracao das IMUs
+  DWT_Init();
+  controleAtivo = true;                 // SysTick passa a rodar rampa/emergencia/LED
+  HAL_TIM_Base_Start_IT(&htim3);
 
-  MPU6050_Init();
-
-  uint32_t last_imu_time = HAL_GetTick();
   uint32_t last_status_time = HAL_GetTick();
   uint32_t last_estop_time = 0;
   uint32_t last_bat_read = 0;
   uint32_t last_bat_pub = 0;
   bool estopEnviado = false;            // ultimo valor efetivamente enviado
   bool estopPendente = true;
+  uint32_t voltasLoop = 0;              // voltas do loop principal (STATUS loop_hz)
 
   while (1)
   {
@@ -764,31 +563,36 @@ int main(void)
         Publicar_Bateria_USB();
     }
 
-    if (now - last_imu_time >= 20) {
-        float dt = (now - last_imu_time) / 1000.0f;
-        if (dt > 0.1f) dt = 0.02f;
-        last_imu_time = now;
-
-        if (MPU6050_Read(&imuFront, dt)) {
-            Publicar_IMU_USB(&imuFront);
-        }
-        HAL_Delay(1); // Breve delay para a porta serial (CDC) liberar
-        if (MPU6050_Read(&imuRear, dt)) {
-            Publicar_IMU_USB(&imuRear);
-        }
-    }
-
+    voltasLoop++;
     if (now - last_status_time >= 1000 && USB_Livre()) {
+        uint32_t janela_ms = now - last_status_time;
         last_status_time = now;
+        // Carga em % de CPU (72 MHz) na ultima janela; zera os acumuladores
+        __disable_irq();
+        uint32_t ps = isrPassosSoma, pm = isrPassosMax, ts = tickSoma, tm = tickMax, voltas = voltasLoop;
+        isrPassosSoma = isrPassosMax = tickSoma = tickMax = 0;
+        float briga = mov.briga_max, briga_cmd = mov.briga_cmd_max;
+        uint32_t sat = mov.saturacoes;
+        mov.briga_max = mov.briga_cmd_max = 0.0f;
+        mov.saturacoes = 0;
+        voltasLoop = 0;
+        __enable_irq();
+        uint32_t ciclos_janela = janela_ms * (SystemCoreClock / 1000U);
+        unsigned long carga_passos = (unsigned long)((uint64_t)ps * 1000U / ciclos_janela);  // em 0,1 %
+        unsigned long carga_tick = (unsigned long)((uint64_t)ts * 1000U / ciclos_janela);
         char escala[16];
         if (!Formatar_Valor_Fixo(escala, sizeof(escala), batEscala, 10000U, 4U)) strcpy(escala, "?");
-        static char msg[160];
+        static char msg[224];
         int len = snprintf(msg, sizeof(msg),
-                           "STATUS:F_who=0x%02X,F_fail=%lu,R_who=0x%02X,R_fail=%lu,rec=%lu,"
+                           "STATUS:pul_max=%lu,pul_cpu=%lu.%lu%%,tick_max=%lu,tick_cpu=%lu.%lu%%,loop_hz=%lu,"
+                           "briga_mm_s=%lu,briga_cmd_mm_s=%lu,sat=%lu,"
                            "estop_pin=%d,bat_mv=%ld,bat_escala=%s,batcfg=%d,buz_pin=%d\n",
-                           imuFront.whoami, (unsigned long)imuFront.falhas,
-                           imuRear.whoami, (unsigned long)imuRear.falhas,
-                           (unsigned long)imu_recuperacoes,
+                           (unsigned long)pm, carga_passos / 10, carga_passos % 10,
+                           (unsigned long)tm, carga_tick / 10, carga_tick % 10,
+                           (unsigned long)((uint64_t)voltas * 1000U / janela_ms),
+                           (unsigned long)lroundf(briga * 1000.0f / STEPS_POR_METRO),
+                           (unsigned long)lroundf(briga_cmd * 1000.0f / STEPS_POR_METRO),
+                           (unsigned long)sat,
                            HAL_GPIO_ReadPin(ESTOP_PORT, ESTOP_PIN) == GPIO_PIN_SET ? 1 : 0,
                            (long)lroundf(batPinoMv), escala, batCfgRecebida ? 1 : 0,
                            HAL_GPIO_ReadPin(BUZZER_PORT, BUZZER_PIN) == GPIO_PIN_SET ? 1 : 0);
@@ -837,34 +641,6 @@ static void MX_ADC1_Init(void)
   hadc1.Init.NbrOfConversion = 1;
   if (HAL_ADC_Init(&hadc1) != HAL_OK) Error_Handler();
   HAL_ADCEx_Calibration_Start(&hadc1);
-}
-
-static void MX_I2C1_Init(void)
-{
-  hi2c1.Instance = I2C1;
-  hi2c1.Init.ClockSpeed = 100000;
-  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
-  hi2c1.Init.OwnAddress1 = 0;
-  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c1.Init.OwnAddress2 = 0;
-  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c1) != HAL_OK) Error_Handler();
-}
-
-static void MX_I2C2_Init(void)
-{
-  hi2c2.Instance = I2C2;
-  hi2c2.Init.ClockSpeed = 100000;
-  hi2c2.Init.DutyCycle = I2C_DUTYCYCLE_2;
-  hi2c2.Init.OwnAddress1 = 0;
-  hi2c2.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c2.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c2.Init.OwnAddress2 = 0;
-  hi2c2.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c2.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c2) != HAL_OK) Error_Handler();
 }
 
 static void MX_TIM3_Init(void)
@@ -927,7 +703,7 @@ static void MX_GPIO_Init(void)
   g.Mode = GPIO_MODE_INPUT;
   g.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(ESTOP_PORT, &g);
-  // I2C e ADC: pinos configurados no stm32f1xx_hal_msp.c
+  // ADC: pino configurado no stm32f1xx_hal_msp.c
 }
 
 // Segura D+ (PA12) em 0 V um instante: o PC ve desconexao e re-enumera

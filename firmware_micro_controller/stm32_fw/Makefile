@@ -1,6 +1,7 @@
 # Firmware da base do Micky (STM32F103C8T6).
 #   make          -> build/micky_base.bin
 #   make flash    -> grava com ST-Link (st-flash)
+#   make test     -> testa a rampa (Src/movimento.c) no PC
 # Dependencias (compilador xPack + HAL/USB da ST) em $(DEPS):
 #   ver README.md desta pasta.
 DEPS    ?= $(HOME)/micky_ws/stm32_toolchain
@@ -18,7 +19,7 @@ USB = $(DEPS)/stm32-mw-usb-device
 
 SRCS = $(wildcard Src/*.c) \
   $(addprefix $(HAL)/Src/stm32f1xx_, hal.c hal_adc.c hal_adc_ex.c hal_cortex.c hal_dma.c \
-     hal_exti.c hal_flash.c hal_flash_ex.c hal_gpio.c hal_gpio_ex.c hal_i2c.c hal_pcd.c \
+     hal_exti.c hal_flash.c hal_flash_ex.c hal_gpio.c hal_gpio_ex.c hal_pcd.c \
      hal_pcd_ex.c hal_pwr.c hal_rcc.c hal_rcc_ex.c hal_tim.c hal_tim_ex.c ll_usb.c) \
   $(USB)/Core/Src/usbd_core.c $(USB)/Core/Src/usbd_ctlreq.c $(USB)/Core/Src/usbd_ioreq.c \
   $(USB)/Class/CDC/Src/usbd_cdc.c
@@ -54,7 +55,13 @@ $(BUILD):
 flash: $(BUILD)/$(TARGET).bin
 	st-flash --reset write $< 0x08000000
 
+# Teste da rampa no PC (mesmo Src/movimento.c, compilado com o gcc do sistema)
+test:
+	mkdir -p $(BUILD)/host
+	gcc -O2 -Wall -fPIC -shared -DMOV_HOST -IInc Src/movimento.c -lm -o $(BUILD)/host/libmovimento.so
+	python3 test/test_movimento.py
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all flash clean
+.PHONY: all flash clean test
