@@ -5,7 +5,7 @@ Base ligada: quando o STM32 comeca a mandar dados (/battery_voltage) depois de
 `base_timeout_s` sem nada (no boot ou ao reconectar), toca 3 notas subindo.
 
 Escuta /battery_low (publicado pelo inverse_kinematic a partir do STM32) e,
-enquanto for true, toca 2 bipes a cada `beep_period_s` segundos.
+enquanto for true, toca 5 bipes a cada `beep_period_s` segundos.
 O som e gerado uma vez em um .wav temporario e tocado com paplay
 (cai para aplay se o paplay falhar).
 
@@ -27,9 +27,12 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 from std_msgs.msg import Bool, Float32
 
 
-def gerar_wav(caminho, notas, volume, pausa_s=0.15, taxa=44100):
-    """notas: lista de (freq_hz, duracao_s), separadas por pausa_s de silencio."""
-    amostras = bytearray()
+def gerar_wav(caminho, notas, volume, pausa_s=0.15, taxa=44100, silencio_inicial_s=0.3):
+    """notas: lista de (freq_hz, duracao_s), separadas por pausa_s de silencio.
+
+    silencio_inicial_s: o PulseAudio suspende a saida apos 5 s sem som (module-suspend-on-idle) e o comeco
+    do som se perde enquanto ela volta; sem esse silencio os bipes curtos do alarme nao saiam."""
+    amostras = bytearray(b"\x00\x00" * int(silencio_inicial_s * taxa))
     amp = int(32767 * max(0.0, min(1.0, volume)))
     rampa = int(0.005 * taxa)  # 5 ms de rampa: evita estalo
     for i, (freq_hz, dur_s) in enumerate(notas):
@@ -58,7 +61,8 @@ class BatteryAlarm(Node):
         self.startup_sound = bool(self.declare_parameter("startup_sound", True).value)
         self.base_timeout = float(self.declare_parameter("base_timeout_s", 3.0).value)
 
-        self.wav = self.criar_wav("alarme", [(freq, 0.15), (freq, 0.15)], volume, 0.15)
+        # 5 bipes (~1,7 s): caixas de som com economia de energia acordam com o som e perdiam um bipe curto isolado
+        self.wav = self.criar_wav("alarme", [(freq, 0.2)] * 5, volume, 0.15)
         self.wav_inicio = self.criar_wav("inicio", [(1047, 0.12), (1319, 0.12), (1568, 0.25)], volume, 0.03)
         self.ultimo_dado_base = None
 
@@ -66,6 +70,7 @@ class BatteryAlarm(Node):
         if not self.players:
             self.get_logger().error("Nem paplay nem aplay encontrados: alarme sonoro desativado")
         self.proc = None
+        self.silencio = None   # paplay tocando silencio enquanto o alarme esta ativo
 
         self.baixa = False
         self.volts = None
@@ -102,10 +107,26 @@ class BatteryAlarm(Node):
             v = f" ({self.volts:.1f} V)" if self.volts is not None else ""
             self.get_logger().warn(f"BATERIA BAIXA{v}: tocando alarme")
             self.baixa = True
+            self.manter_audio_ligado(True)
             self.tocar()
         elif not msg.data and self.baixa:
             self.get_logger().info("Bateria ok: alarme desligado")
             self.baixa = False
+            self.manter_audio_ligado(False)
+
+    def manter_audio_ligado(self, ligar):
+        """Toca silencio sem parar enquanto o alarme esta ativo. A placa de som do PC desliga o amplificador apos
+        1 s sem som (snd_hda_intel power_save=1) e demora a religar: um bipe isolado a cada 5 s se perdia."""
+        if ligar and self.silencio is None and shutil.which("paplay"):
+            try:
+                self.silencio = subprocess.Popen(
+                    ["paplay", "--raw", "--format=s16le", "--rate=8000", "--channels=1", "/dev/zero"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                self.get_logger().warn(f"Nao consegui manter o audio ligado: {e}")
+        elif not ligar and self.silencio is not None:
+            self.silencio.terminate()
+            self.silencio = None
 
     def tick(self):
         if self.baixa:
@@ -138,6 +159,7 @@ class BatteryAlarm(Node):
                 self.players.pop(0)
 
     def destroy_node(self):
+        self.manter_audio_ligado(False)
         for f in (self.wav, self.wav_inicio):
             try:
                 os.remove(f)

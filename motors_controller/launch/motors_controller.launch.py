@@ -28,7 +28,7 @@ def generate_launch_description():
             {'imu_front_frame_id': 'imu_front_link'},
             {'imu_rear_frame_id': 'imu_rear_link'},
             # bateria (PB0): V = V_pino * battery_scale; alarme abaixo de low_v, desliga acima de ok_v
-            {'battery_scale': 21.91},
+            {'battery_scale': 21.70},  # 2 pontos: 40,2 V <-> 1835 mV e 32,0 V <-> 1487 mV (erro <= 0,4 V)
             {'battery_low_v': 36.0},
             {'battery_ok_v': 37.0},
         ]
@@ -56,6 +56,7 @@ def generate_launch_description():
         executable='imu_odom_node',
         name='imu_odom_node',
         output='screen',
+        condition=IfCondition(publish_imu_tf)
     )
 
     arm_estop_node = Node(
@@ -92,7 +93,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('use_rviz', default_value='false', description='Activate RViz'),
         DeclareLaunchArgument('rviz_config', default_value='', description='Path to the RViz configuration file'),
-        DeclareLaunchArgument('publish_imu_tf', default_value='true', description='Publish static TFs for the front and rear IMUs'),
+        DeclareLaunchArgument('publish_imu_tf', default_value='false', description='Run the IMU static TFs and imu_odom_node (IMUs are not used)'),
         DeclareLaunchArgument('imu_parent_frame', default_value='base_link', description='Parent frame of the IMU TFs'),
         DeclareLaunchArgument('imu_front_x', default_value='0.245', description='X offset (m) of the front IMU'),
         DeclareLaunchArgument('imu_rear_x', default_value='-0.325', description='X offset (m) of the rear IMU'),

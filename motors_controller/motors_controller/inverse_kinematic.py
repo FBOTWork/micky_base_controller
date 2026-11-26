@@ -11,6 +11,8 @@ import glob
 import time
 import math
 
+from motors_controller.rampa import RampaCorpo
+
 
 class InverseKinematic(Node):
     serial_erro = False
@@ -20,7 +22,6 @@ class InverseKinematic(Node):
 
         self.CMD_TIMEOUT_S = 0.5
         self.last_cmd_time = self.get_clock().now()
-        self.last_cmd_dt_time = self.get_clock().now()
         self.stop_sent = True
 
         distancia_entre_eixos = 0.41
@@ -78,10 +79,19 @@ class InverseKinematic(Node):
         self.declare_parameter("motor_baud", 115200)
         self.declare_parameter("imu_front_frame_id", "imu_front_link")
         self.declare_parameter("imu_rear_frame_id", "imu_rear_link")
-        # bateria: V_bateria = V_pino_PB0 * battery_scale (calibrado: 40,2 V -> 1835 mV no pino)
-        self.declare_parameter("battery_scale", 21.91)
+        # bateria: V_bateria = V_pino_PB0 * battery_scale (calibrado: 40,2 V -> 1835 mV e 32,0 V -> 1487 mV no pino)
+        self.declare_parameter("battery_scale", 21.70)
         self.declare_parameter("battery_low_v", 36.0)   # abaixo disso (por 5 s): buzzer + LED piscando
         self.declare_parameter("battery_ok_v", 37.0)    # acima disso (por 5 s): alarme desliga
+        # rampa de velocidade do corpo (motors_controller/rampa.py), antes da cinematica inversa. Mudam com
+        # ros2 param set /inverse_kinematic_node <nome> <valor>, sem reiniciar.
+        self.declare_parameter("rampa_habilitada", True)
+        self.declare_parameter("accel_lin", 0.5)    # m/s^2 acelerando (0 a 0,5 m/s em 1 s)
+        self.declare_parameter("decel_lin", 1.0)    # m/s^2 freando (de 0,5 m/s para em ~12 cm)
+        self.declare_parameter("accel_ang", 1.5)    # rad/s^2
+        self.declare_parameter("decel_ang", 3.0)    # rad/s^2
+        self.declare_parameter("fator_acel_vmax", 1.0)  # < 1: aceleracao cai com a velocidade (curva de torque)
+        self.declare_parameter("rampa_hz", 50.0)
 
         motor_port = self.get_parameter("motor_port").get_parameter_value().string_value
         motor_baud = self.get_parameter("motor_baud").get_parameter_value().integer_value
@@ -93,6 +103,9 @@ class InverseKinematic(Node):
         self.motor_serial = self.open_serial(self.find_serial_port(motor_port), motor_baud)
         self.get_logger().info(f"Motor (STM32) conectado em {self.motor_serial.port} a {motor_baud} bps")
 
+        self.rampa = RampaCorpo()
+        self.alvo = (0.0, 0.0, 0.0)   # ultimo /cmd_vel (vx, vy, wz no padrao ROS)
+        self.last_tick_time = self.get_clock().now()
         self.subscription = self.create_subscription(Twist, "/cmd_vel", self.cmd_vel_callback, 10)
         self.imu_publishers = {
             "IMU_F": self.create_publisher(Imu, "/imu/front/data_raw", 10),
@@ -116,6 +129,7 @@ class InverseKinematic(Node):
             Bool, "/battery_low", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
         self.watchdog_timer = self.create_timer(0.1, self.watchdog_check)
+        self.rampa_timer = self.create_timer(1.0 / self.get_parameter("rampa_hz").value, self.rampa_tick)
         self.imu_read_timer = self.create_timer(0.02, self.read_imu_serial)
         # reenvia a calibracao da bateria (o STM perde ao resetar/reconectar)
         self.battery_cfg_timer = self.create_timer(2.0, self.send_battery_cfg)
@@ -210,6 +224,13 @@ class InverseKinematic(Node):
                 baixa = estado == "1"
             except (ValueError, IndexError):
                 self.get_logger().warn(f"Linha de bateria invalida: {line}", throttle_duration_sec=5.0)
+                return
+            if estado == "3":  # firmware com BATERIA_HABILITADA 0: sem medida, nunca baixa
+                if not getattr(self, "battery_disabled", False):
+                    self.battery_disabled = True
+                    self.get_logger().info("Medidor de bateria desativado no firmware (BATERIA_HABILITADA 0)")
+                    self.battery_low = False
+                    self.battery_low_pub.publish(Bool(data=False))
                 return
             ausente = estado == "2"  # STM le < 10 V: bateria desconectada (so USB)
             if ausente != getattr(self, "battery_absent", None):
@@ -377,37 +398,59 @@ class InverseKinematic(Node):
         return (self.KP_YAW * erro) + (self.KI_YAW * self.yaw_integral) + (self.KD_YAW * derivada)
 
     def cmd_vel_callback(self, msg):
+        """So guarda o alvo; quem manda para a placa e o rampa_tick (50 Hz)."""
         if self.estop:
             return  # o STM32 ja parou e ignora comandos; nao acumula estado de heading
+        self.last_cmd_time = self.get_clock().now()
+        self.alvo = (msg.linear.x, msg.linear.y, msg.angular.z)
+
+    def atualizar_rampa_params(self):
+        p = self.get_parameter
+        r = self.rampa
+        r.accel_lin, r.decel_lin = p("accel_lin").value, p("decel_lin").value
+        r.accel_ang, r.decel_ang = p("accel_ang").value, p("decel_ang").value
+        r.fator_acel_vmax = p("fator_acel_vmax").value
+
+    def rampa_tick(self):
         now = self.get_clock().now()
-        dt = (now - self.last_cmd_dt_time).nanoseconds / 1e9
+        dt = (now - self.last_tick_time).nanoseconds / 1e9
         dt = dt if 0.0 < dt < 0.5 else 0.02
+        self.last_tick_time = now
 
-        self.last_cmd_dt_time = now
-        self.last_cmd_time = now
+        if self.estop:
+            # placa parada pelo botao: ao soltar, recomeca do zero
+            self.rampa.zerar()
+            self.alvo = (0.0, 0.0, 0.0)
+            self.stop_sent = True
+            self.heading_locked = False
+            return
 
-        vx_comandado = msg.linear.x
-        vy_comandado = -msg.linear.y
-        vw_comandado = -msg.angular.z
+        if self.get_parameter("rampa_habilitada").value:
+            self.atualizar_rampa_params()
+            vx, vy, wz = self.rampa.passo(*self.alvo, dt)
+        else:
+            vx, vy, wz = self.alvo
+            self.rampa.vx, self.rampa.vy, self.rampa.wz = vx, vy, wz
 
-        if vx_comandado == 0.0 and vy_comandado == 0.0 and vw_comandado == 0.0:
-            vw_effective = 0.0
+        if vx == 0.0 and vy == 0.0 and wz == 0.0:
+            if self.stop_sent:
+                return  # ja parado e avisado: nao fica mandando zero
             self.heading_locked = False
             self.stop_sent = True
-        else:
-            vw_effective = self.calcular_correcao_heading(vw_comandado, dt)
-            self.stop_sent = False
+            self.send_serial(0.0, 0.0, 0.0, 0.0)
+            return
 
-        v_fl, v_fr, v_rl, v_rr = self.cinematica_inversa(vx_comandado, vy_comandado, vw_effective)
-        self.send_serial(v_fl, v_fr, v_rl, v_rr)
+        self.stop_sent = False
+        vw_effective = self.calcular_correcao_heading(-wz, dt)
+        self.send_serial(*self.cinematica_inversa(vx, -vy, vw_effective))
 
     def watchdog_check(self):
+        # /cmd_vel parou de chegar: alvo zero, a rampa freia (decel_lin). O timeout de 500 ms da placa so age se
+        # este no travar, porque o rampa_tick segue mandando.
         elapsed = (self.get_clock().now() - self.last_cmd_time).nanoseconds / 1e9
-        if elapsed > self.CMD_TIMEOUT_S and not self.stop_sent:
-            self.get_logger().warn("Watchdog: Sinal de /cmd_vel perdido. Parada de emergência!")
-            self.send_serial(0.0, 0.0, 0.0, 0.0)
-            self.stop_sent = True
-            self.heading_locked = False
+        if elapsed > self.CMD_TIMEOUT_S and self.alvo != (0.0, 0.0, 0.0):
+            self.get_logger().warn("Watchdog: Sinal de /cmd_vel perdido. Freando ate parar.")
+            self.alvo = (0.0, 0.0, 0.0)
 
 
 def main(args=None):
