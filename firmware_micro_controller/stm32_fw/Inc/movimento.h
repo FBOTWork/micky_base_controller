@@ -22,9 +22,14 @@
 #define MOV_RODAS 4
 
 #define PULSOS_POR_REV     1600.0f
-#define VELOCIDADE_MAX     4000.0f    // passos/s por roda (0,785 m/s com roda de 5 cm)
-#define ACELERACAO         1000.0f    // passos/s^2 da roda que mais muda (0,196 m/s^2); o velocity_smoother do Nav2 usa um pouco menos
-#define ACELERACAO_PARADA  2000.0f    // so na parada total (comando zero, timeout)
+#define VELOCIDADE_MAX     2600.0f    // passos/s por roda (0,51 m/s com roda de 5 cm). 26/11: com uma roda a
+                                      // ~3200 passos/s (0,63 m/s) no movimento combinado o robo parava; acima disto
+                                      // as quatro rodas sao reduzidas na mesma proporcao
+/* SEM RAMPA (26/11, a pedido): a placa vai direto ao comando e para na hora; quem limita a aceleracao e o
+ * planejador/teleop. Valores enormes = o alvo e atingido no mesmo tick de 1 kHz. Para voltar a ter rampa: 600
+ * (0,118 m/s^2) e 2000 na parada. A briga continua zero (as 4 rodas saltam juntas para uma combinacao valida). */
+#define ACELERACAO       1.0e9f       // passos/s^2: sem rampa
+#define ACELERACAO_PARADA 1.0e9f     // sem rampa tambem na parada: comando zero para na hora
 #define RAIO_RODA             0.05f
 #define MOV_PI          3.14159265359f
 #define STEPS_POR_METRO (PULSOS_POR_REV / (2.0f * MOV_PI * RAIO_RODA))

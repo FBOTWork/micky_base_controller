@@ -25,7 +25,7 @@ LIB = os.path.join(AQUI, "..", "build", "host", "libmovimento.so")
 def _ler_define(nome):
     """Le um #define de Inc/movimento.h (o teste sempre usa os valores do firmware)."""
     with open(os.path.join(AQUI, "..", "Inc", "movimento.h")) as f:
-        m = re.search(r"#define\s+%s\s+([0-9.]+)f?" % nome, f.read())
+        m = re.search(r"#define\s+%s\s+([0-9.]+(?:[eE][+-]?[0-9]+)?)f?" % nome, f.read())
     return float(m.group(1))
 
 

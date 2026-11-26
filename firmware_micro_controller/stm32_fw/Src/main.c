@@ -131,6 +131,20 @@ StepperMotor motorFL, motorFR, motorRL, motorRR;
 StepperMotor* const motores[4] = {&motorFL, &motorFR, &motorRL, &motorRR};
 Movimento mov;   // alvo/atual das 4 rodas (mesma ordem de motores[])
 
+/* Dados para depuracao pelo ST-Link (lidos da RAM com a placa rodando, sem parar o firmware):
+ *   st-flash read <endereco de dbg> 48 arq   (endereco: arm-none-eabi-nm build/micky_base.elf | grep dbg)
+ * passos = pulsos mandados a cada roda desde o boot, com sinal (sentido do ROS, antes do invert_dir):
+ * odometria do que a placa mandou; comparada com a do lidar mostra quanto o robo realmente andou. */
+typedef struct {
+    uint32_t magic;                 // 0x4D4B4442 'MKDB'
+    volatile uint32_t tick_ms;      // HAL_GetTick no ultimo tick de controle
+    volatile int32_t passos[4];     // FL FR RL RR
+    volatile uint32_t comandos;     // linhas de velocidade aplicadas
+    volatile float cmd[4];          // ultimo comando recebido (m/s)
+    volatile uint32_t estop;        // 1 = emergencia
+} DebugBase;
+volatile DebugBase dbg = {.magic = 0x4D4B4442u};
+
 #define SERIAL_TIMEOUT_MS 500
 uint32_t ultimoComandoValido = 0;
 bool roboParado = true;
@@ -291,7 +305,10 @@ void Passos_ISR(void) {
         uint32_t anterior = m->step_phase;
         uint32_t fase = anterior + m->step_increment;
         m->step_phase = fase;
-        if (fase < anterior) subir |= m->pin_pul;
+        if (fase < anterior) {
+            subir |= m->pin_pul;
+            dbg.passos[i] += m->direction;
+        }
     }
     if (subir) GPIOB->BSRR = subir;
 
@@ -318,6 +335,8 @@ void Passos_ISR(void) {
 void Controle_Tick_1kHz(void) {
     if (!controleAtivo) return;
     uint32_t t0 = DWT->CYCCNT;
+    dbg.tick_ms = HAL_GetTick();
+    dbg.estop = estopAtivo ? 1u : 0u;
     Processar_Rampas_1kHz();
     Estop_Tick_1kHz();       // depois da rampa: com emergencia, zera o que a rampa calculou
     Sinalizacao_Tick_1kHz();
@@ -451,6 +470,8 @@ static void Processar_Velocidades(char* linha) {
         } else {
             const float v[4] = {vFL, vFR, vRL, vRR};
             Mov_Comando(&mov, v);
+            for (int k = 0; k < 4; k++) dbg.cmd[k] = v[k];
+            dbg.comandos++;
             roboParado = false;
         }
         ultimoVFL = vFL; ultimoVFR = vFR; ultimoVRL = vRL; ultimoVRR = vRR;
@@ -531,7 +552,11 @@ int main(void)
         Processar_Comando(linha);
     }
 
-    if (!roboParado && (now - ultimoComandoValido > SERIAL_TIMEOUT_MS)) {
+    // Tempo desde o ultimo comando com o relogio ATUAL e com sinal: 'now' foi lido antes de processar o comando, e
+    // ultimoComandoValido (HAL_GetTick() ao processar) podia ficar 1 ms a frente; now - ultimo (sem sinal) virava
+    // ~4e9 e parava o robo 1-3 vezes por segundo mesmo com comandos chegando a 15 Hz (26/11: roda presa em ~920
+    // passos/s com alvo 2546, robo lento e oscilando). Existia tambem no firmware de 23/11.
+    if (!roboParado && (int32_t)(HAL_GetTick() - ultimoComandoValido) > (int32_t)SERIAL_TIMEOUT_MS) {
         Parar_Robo(); roboParado = true;
         ultimoVFL = 0.0f; ultimoVFR = 0.0f; ultimoVRL = 0.0f; ultimoVRR = 0.0f;
     }
